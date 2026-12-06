@@ -1,0 +1,25 @@
+name: Build larp.exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [hdd-fix]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: rustup show
+
+      - name: Build
+        shell: pwsh
+        run: cargo build --release -p larp
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-exe-hdd-fix
+          path: target/release/larp.exe

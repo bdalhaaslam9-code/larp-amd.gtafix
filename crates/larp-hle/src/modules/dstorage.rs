@@ -155,6 +155,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return from_win32(&error);
     }
     tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    detect_hdd(&name);
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
@@ -1122,6 +1123,93 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
+/// Set when the game's data lives on a disk with a seek penalty (an HDD).
+static HDD: AtomicBool = AtomicBool::new(false);
+static DISK_LOCK: Mutex<()> = Mutex::new(());
+
+/// The lock that keeps file reads one at a time on an HDD; none on an SSD.
+/// Decompression stays parallel: only the disk access is serialized.
+fn hdd_guard() -> Option<MutexGuard<'static, ()>> {
+    if !HDD.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Decides once, from the first game file opened, whether the data is on
+/// an HDD. `LARP_DSTORAGE_HDD=1` forces the HDD mode, `0` turns it off,
+/// `auto` (the default) asks Windows whether the drive has a seek penalty.
+fn detect_hdd(path: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mode = std::env::var("LARP_DSTORAGE_HDD").unwrap_or_default();
+        let hdd = match mode.trim() {
+            "1" => true,
+            "0" => false,
+            _ => drive_has_seek_penalty(path).unwrap_or(false),
+        };
+        HDD.store(hdd, Ordering::Relaxed);
+        tracing::info!(path, hdd, "dstorage: disk type (reads are serialized on an HDD)");
+    });
+}
+
+/// Whether the drive letter of `path` is on a device that reports a seek
+/// penalty; `None` when it cannot be asked (a virtual drive, no access).
+fn drive_has_seek_penalty(path: &str) -> Option<bool> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    let b = path.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let volume: Vec<u16> = format!("\\\\.\\{}:", b[0] as char)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: plain Win32 calls on a handle opened and closed here, with
+    // buffers of the sizes passed.
+    unsafe {
+        let handle = CreateFileW(
+            volume.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut query: STORAGE_PROPERTY_QUERY = std::mem::zeroed();
+        query.PropertyId = StorageDeviceSeekPenaltyProperty;
+        query.QueryType = PropertyStandardQuery;
+        let mut out: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast::<c_void>(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut out).cast::<c_void>(),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        (ok != 0).then(|| out.IncursSeekPenalty != 0)
+    }
+}
+
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
@@ -1151,6 +1239,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
+    // On a spinning disk, one read at a time: parallel reads from many
+    // offsets make the head seek back and forth and the throughput collapses.
+    let _disk = hdd_guard();
     let mut done = 0;
     loop {
         if done == out.len() {
