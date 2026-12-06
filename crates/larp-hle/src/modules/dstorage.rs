@@ -1206,7 +1206,7 @@ fn drive_has_seek_penalty(path: &str) -> Option<bool> {
             std::ptr::null_mut(),
         );
         CloseHandle(handle);
-        (ok != 0).then(|| out.IncursSeekPenalty != 0)
+        (ok != 0).then(|| out.IncursSeekPenalty)
     }
 }
 
