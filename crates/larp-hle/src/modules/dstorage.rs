@@ -861,7 +861,11 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     );
 }
 
-/// Adds a command to the queue; blocks while the queue is full. A queue's
+/// Status entries a full queue still takes past its capacity ([`queue`]).
+const STATUS_OVERFLOW: usize = 64;
+
+/// Adds a command to the queue; blocks while the queue is full (a read;
+/// a status entry only past [`STATUS_OVERFLOW`]). A queue's
 /// requests start at the title's Submit and not before.
 ///
 /// The title fills a batch of up to 4,095 requests into a queue of 4,159
@@ -898,6 +902,13 @@ fn queue(this: QueueRef, command: Command) {
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
+            break;
+        }
+        // A status entry never waits for room: it is no read, and waiting
+        // for a read to finish (on a hard disk, tens of milliseconds) stalls
+        // the title's thread that enqueues it. A few may go past the
+        // capacity (from VIctory-Hydra / larp #1549).
+        if matches!(command, Command::Status(_)) && lane.entries() < lane.capacity + STATUS_OVERFLOW {
             break;
         }
         // Full with commands the title has not submitted: nothing would
