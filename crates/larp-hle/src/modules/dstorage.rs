@@ -482,9 +482,51 @@ impl Scheduler {
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// across runs ([`store`]), and every read of a file on a hard disk.
+///
+/// The store is only worth it on an SSD: `LARP_DSTORAGE_CACHE_DIR` puts it
+/// anywhere; unset, a `dir` on a hard disk is replaced by
+/// `%LOCALAPPDATA%\larp\dstorage` when that is not on one.
 pub fn use_cache(dir: std::path::PathBuf) {
-    store::open(dir);
+    store::open(store_dir(dir));
+}
+
+fn store_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
+    if let Some(chosen) = std::env::var_os("LARP_DSTORAGE_CACHE_DIR").filter(|v| !v.is_empty()) {
+        let chosen = std::path::PathBuf::from(chosen);
+        match std::fs::create_dir_all(&chosen) {
+            Ok(()) => {
+                tracing::info!(dir = %chosen.display(), "dstorage store: LARP_DSTORAGE_CACHE_DIR");
+                return chosen;
+            }
+            Err(error) => {
+                tracing::warn!(dir = %chosen.display(), %error, "dstorage store: LARP_DSTORAGE_CACHE_DIR cannot be made");
+            }
+        }
+    }
+    if hdd::path_is_hdd(&dir) != Some(true) {
+        return dir;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("larp").join("dstorage"))
+        .filter(|d| hdd::path_is_hdd(d) == Some(false));
+    match local {
+        Some(local) if std::fs::create_dir_all(&local).is_ok() => {
+            tracing::info!(
+                from = %dir.display(),
+                to = %local.display(),
+                "dstorage store: the cache folder is on a hard disk; the store goes to the SSD (LARP_DSTORAGE_CACHE_DIR to choose)"
+            );
+            local
+        }
+        _ => {
+            tracing::warn!(
+                dir = %dir.display(),
+                "dstorage store: on a hard disk and no SSD found; set LARP_DSTORAGE_CACHE_DIR to a folder on an SSD"
+            );
+            dir
+        }
+    }
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -957,7 +999,24 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        // A file on a hard disk: the store holds its plain reads too.
+        let wanted = if on_hdd(request) { store::wanted(request, file_id(request), true) } else { None };
+        if let Some(wanted) = &wanted
+            && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
+            && stored.bytes().len() == size
+        {
+            let bytes = stored.bytes();
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(bytes);
+                    Ok(size)
+                })
+            })
+            .map_err(|hr| fail(hr, "copying"))?;
+            return Ok(Served::Stored);
+        }
+        let mut kept = None;
+        let result = stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
@@ -965,16 +1024,23 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
+                if let Some(wanted) = &wanted {
+                    kept = wanted.keep(&data);
+                }
                 Ok(size)
             })
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+        if let (Some(wanted), Some(kept), Ok(_)) = (wanted, kept, &result) {
+            wanted.put(kept);
+        }
+        return result;
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = store::wanted(request, file_id(request), on_hdd(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -1015,6 +1081,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// Whether a request's file is on a hard disk ([`hdd`]).
+fn on_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 {
+        return false;
+    }
+    // SAFETY: as in `file_id`.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.hdd.is_some()
 }
 
 /// The store's name for a request's file (none for a memory source).
