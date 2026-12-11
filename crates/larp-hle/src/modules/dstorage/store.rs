@@ -25,7 +25,10 @@
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! (256 by default), or when less than 8 GiB stay free on its drive.
+//!
+//! For a file on a hard disk ([`super::hdd`]) zlib-only and uncompressed
+//! requests are kept too, so the store is an SSD cache of the disk.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -60,6 +63,8 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// Free space the store leaves on its drive.
+const MIN_FREE: u64 = 8 << 30;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
@@ -390,6 +395,14 @@ fn append_entry(
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    // Never fill the drive: every 256 MiB written, at least 8 GiB must stay free.
+    static NEXT_SPACE_CHECK: AtomicU64 = AtomicU64::new(0);
+    if files.data_end >= NEXT_SPACE_CHECK.load(Relaxed) {
+        NEXT_SPACE_CHECK.store(files.data_end + (256 << 20), Relaxed);
+        if super::hdd::free_bytes(&store.data).is_some_and(|free| free < MIN_FREE) {
+            return Ok(WriteOutcome::OverCap);
+        }
+    }
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -547,8 +560,10 @@ pub(crate) struct Wanted<'a> {
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+/// `hdd`: the request's file is on a hard disk, so its zlib-only and plain
+/// reads are kept too (an SSD read beats an HDD seek).
+pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, hdd: bool) -> Option<Wanted<'a>> {
+    if request.options & BCPACK == 0 && !hdd {
         return None;
     }
     match STATE.load(Acquire) {

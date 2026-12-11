@@ -15,6 +15,11 @@ jobs:
         shell: pwsh
         run: cargo build --release -p larp
 
+      - name: Test the HDD code
+        shell: pwsh
+        continue-on-error: true
+        run: cargo test --release -p larp-hle hdd
+
       - name: Package (latest larp-amd release + patched larp.exe)
         shell: pwsh
         env:

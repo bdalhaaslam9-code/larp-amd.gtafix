@@ -108,6 +108,31 @@ fn file_is_hdd(file: &std::fs::File) -> Option<bool> {
     drive_is_hdd(bytes[0] as char)
 }
 
+/// `Some(true)` when `path` (a folder or file, absolute or not) is on a
+/// drive with a seek penalty.
+pub fn path_is_hdd(path: &std::path::Path) -> Option<bool> {
+    drive_is_hdd(drive_letter(path)?)
+}
+
+/// The drive letter of `path` (made absolute first).
+fn drive_letter(path: &std::path::Path) -> Option<char> {
+    let abs = std::path::absolute(path).ok()?;
+    let text = abs.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let bytes = text.as_bytes();
+    (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()).then(|| bytes[0] as char)
+}
+
+/// Free bytes for this user on the drive of `path`.
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root: Vec<u16> = format!(r"{}:\", drive_letter(path)?).encode_utf16().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated root path and an out value; the others may be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
 /// Asks the volume for `StorageDeviceSeekPenaltyProperty` (no admin rights
 /// needed).
 fn drive_is_hdd(letter: char) -> Option<bool> {
