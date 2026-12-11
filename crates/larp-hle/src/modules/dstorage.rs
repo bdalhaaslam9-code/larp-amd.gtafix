@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod hdd;
 mod stats;
 mod store;
 
@@ -158,7 +159,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let hdd = hdd::wanted(&file, &name).then(hdd::next_key);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id, hdd });
     put(out, file)
 }
 
@@ -287,6 +289,9 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Its key for the hard-disk arbiter, when its drive is a hard disk
+    /// ([`hdd`]).
+    hdd: Option<u64>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -415,6 +420,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Its queue's class, for the hard-disk arbiter ([`hdd`]).
+    class: usize,
 }
 
 // SAFETY: as for `Lane`.
@@ -503,6 +510,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        hdd::CLASS.with(|c| c.set(job.class));
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -556,6 +564,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            class,
         })
     }
 
@@ -1184,11 +1193,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if let Some(key) = state.hdd {
+        return read_from_hdd(&state.file, key, request.offset, out);
+    }
+    let _permit = file_read_limit().map(FileReadLimit::acquire);
+    let file = &state.file;
     let mut done = 0;
     loop {
         if done == out.len() {
@@ -1200,6 +1211,37 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     }
+}
+
+/// [`read_from`] for a file on a hard disk: through the arbiter, a chunk
+/// per grant, in head order ([`hdd`]).
+fn read_from_hdd(file: &std::fs::File, key: u64, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
+    let class = hdd::CLASS.with(std::cell::Cell::get);
+    let mut done = 0;
+    while done < out.len() {
+        let grant = hdd::ARBITER.acquire(class, key, offset + done as u64);
+        // Chunks back to back while nothing more urgent waits: the head is
+        // already there.
+        loop {
+            let end = (done + hdd::CHUNK).min(out.len());
+            match file.seek_read(&mut out[done..end], offset + done as u64) {
+                Ok(0) => {
+                    grant.done(key, offset + done as u64);
+                    return Err(END_OF_FILE);
+                }
+                Ok(n) => done += n,
+                Err(error) => {
+                    grant.done(key, offset + done as u64);
+                    return Err(from_win32(&error));
+                }
+            }
+            if done == out.len() || hdd::ARBITER.higher_waits(class) {
+                break;
+            }
+        }
+        grant.done(key, offset + done as u64);
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
