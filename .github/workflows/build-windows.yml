@@ -15,7 +15,28 @@ jobs:
         shell: pwsh
         run: cargo build --release -p larp
 
-      - name: Upload larp.exe
+      - name: Package (latest larp-amd release + patched larp.exe)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R iceboerg00/larp-amd --pattern "*.zip" --dir release
+          $zip = Get-ChildItem release -Filter *.zip | Select-Object -First 1
+          Write-Host "Release package: $($zip.Name)"
+          Expand-Archive $zip.FullName -DestinationPath package
+          $exe = Get-ChildItem package -Recurse -Filter larp.exe |
+            Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $exe) { throw "bin\larp.exe not found in $($zip.Name)" }
+          Copy-Item target\release\larp.exe $exe.FullName -Force
+          Write-Host "Replaced $($exe.FullName)"
+
+      - name: Upload full package
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-amd-hdd-full
+          path: package/
+
+      - name: Upload larp.exe only
         uses: actions/upload-artifact@v4
         with:
           name: larp-exe
